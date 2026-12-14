@@ -88,7 +88,7 @@ static void LoadPalette(void)
 static const struct { short width, height; UInt32 timing; } kResolution[kModes] = {
     { 0, 0, timingVESA_1024x768_60hz },     /* the panel itself */
     { 800, 600, timingVESA_800x600_60hz },
-    { 640, 480, timingAppleVGA_640x480_60hz },
+    { 640, 480, timingApple_640x480_67hz },
     { 512, 384, timingApple_512x384_60hz },
 };
 static long Width(long mode) { return mode == 1 ? g.width : kResolution[mode - 1].width; }
