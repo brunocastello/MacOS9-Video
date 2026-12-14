@@ -5,3 +5,6 @@ add_compile_options(-Wno-multichar -Wall)
 
 add_application(VideoProbe probe/probe.c TYPE "APPL" CREATOR "VidP")
 target_link_libraries(VideoProbe NameRegistryLib)
+
+add_application(VideoSwitch switch/switch.c TYPE "APPL" CREATOR "VidS")
+target_link_libraries(VideoSwitch NameRegistryLib)

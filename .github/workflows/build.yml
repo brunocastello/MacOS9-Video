@@ -40,7 +40,7 @@ jobs:
               tc=/Retro68-build/toolchain/powerpc-apple-macos/cmake/retroppc.toolchain.cmake
               cmake -S . -B /tmp/build -DCMAKE_TOOLCHAIN_FILE="$tc"
               cmake --build /tmp/build
-              cp /tmp/build/VideoProbe.bin out/
+              cp /tmp/build/VideoSwitch.bin out/
             '
           ls -l out
 
