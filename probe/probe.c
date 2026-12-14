@@ -78,6 +78,19 @@ static void Card(const RegEntryID *entry)
     }
 }
 
+/* which driver sits on this node: the text in its description (signature, name, version) */
+static void Descriptor(const RegEntryID *entry)
+{
+    static UInt8 d[512];
+    RegPropertyValueSize size = sizeof(d);
+    long i;
+    if (RegistryPropertyGet(entry, "driver-descriptor", d, &size) != noErr) return;
+    Put("    driver-descriptor: ");
+    for (i = 0; i < (long)size && i < 110; i++)
+        if (d[i] >= 32 && d[i] < 127 && gLen < 380) gLine[gLen++] = d[i];
+    End();
+}
+
 static void Registry(void)
 {
     RegEntryIter cookie;
@@ -100,6 +113,9 @@ static void Registry(void)
                 Put(path); End();
                 (void)Property(&entry, "vendor-id", value, sizeof(value));
                 (void)Property(&entry, "device-id", value, sizeof(value));
+                (void)Property(&entry, "driver-ref", value, sizeof(value));
+                (void)Property(&entry, "driver-ptr", value, sizeof(value));
+                Descriptor(&entry);
                 Card(&entry);
             }
         }
@@ -108,16 +124,21 @@ static void Registry(void)
     (void)RegistryEntryIterateDispose(&cookie);
 }
 
+/* every screen Mac OS believes it has */
 static void Screen(void)
 {
-    GDHandle device = GetMainDevice();
-    PixMapHandle map = (**device).gdPMap;
-    Put("screen: base "); Hex((UInt32)(**map).baseAddr, 8);
-    Put(" rowBytes "); Hex((**map).rowBytes & 0x3FFF, 4);
-    Put(" depth "); Hex((**map).pixelSize, 2);
-    Put(" width "); Hex((**map).bounds.right - (**map).bounds.left, 4);
-    Put(" height "); Hex((**map).bounds.bottom - (**map).bounds.top, 4);
-    End();
+    GDHandle device;
+    for (device = GetDeviceList(); device; device = GetNextDevice(device)) {
+        PixMapHandle map = (**device).gdPMap;
+        Put("screen: refnum "); Hex((UInt16)(**device).gdRefNum, 4);
+        Put(" base "); Hex((UInt32)(**map).baseAddr, 8);
+        Put(" rowBytes "); Hex((**map).rowBytes & 0x3FFF, 4);
+        Put(" depth "); Hex((**map).pixelSize, 2);
+        Put(" rect "); Hex((UInt16)(**device).gdRect.left, 4); Put(" "); Hex((UInt16)(**device).gdRect.top, 4);
+        Put(" "); Hex((UInt16)(**device).gdRect.right, 4); Put(" "); Hex((UInt16)(**device).gdRect.bottom, 4);
+        if (device == GetMainDevice()) Put(" main");
+        End();
+    }
 }
 
 int main(void)
