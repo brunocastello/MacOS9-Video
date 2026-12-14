@@ -14,3 +14,6 @@ add_custom_target(snowypef ALL DEPENDS snowy.pef)
 
 add_application(DriverTest drvtest/drvtest.c TYPE "APPL" CREATOR "VidD")
 target_link_libraries(DriverTest NameRegistryLib DriverServicesLib VideoServicesLib)
+
+add_application(VideoProbe probe/probe.c TYPE "APPL" CREATOR "VidP")
+target_link_libraries(VideoProbe NameRegistryLib)
