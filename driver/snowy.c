@@ -152,7 +152,7 @@ static Boolean IsPanel(const RegEntryID *node)
     return true;
 }
 
-static OSStatus Initialize(const RegEntryID *node)
+static OSStatus InitVideo(const RegEntryID *node)
 {
     long i, format;
     if (!IsPanel(node)) return paramErr;
@@ -177,7 +177,7 @@ static OSStatus Initialize(const RegEntryID *node)
     return noErr;
 }
 
-static OSStatus Open(void)
+static OSStatus OpenVideo(void)
 {
     if (g.running) return noErr;
     if (VSLNewInterruptService(&g.node, kVBLInterruptServiceType, &g.vbl) != noErr) g.vbl = 0;
@@ -186,7 +186,7 @@ static OSStatus Open(void)
     return noErr;
 }
 
-static OSStatus Close(void)
+static OSStatus CloseVideo(void)
 {
     AbsoluteTime remaining;
     if (!g.running) return noErr;
@@ -198,7 +198,7 @@ static OSStatus Close(void)
 }
 
 /* ---- color tables ---- */
-static void SetGamma(const GammaTbl *table)
+static void LoadGamma(const GammaTbl *table)
 {
     long c, i;
     if (table && table->gDataWidth == 8 && table->gDataCnt == 256 && (table->gChanCnt == 1 || table->gChanCnt == 3)) {
@@ -228,7 +228,7 @@ static GammaTbl *CopyGamma(void)
 }
 
 /* csStart < 0: each entry says its own index; else entries csStart..csStart+csCount */
-static OSStatus SetEntries(const VDSetEntryRecord *r, Boolean direct)
+static OSStatus PutEntries(const VDSetEntryRecord *r, Boolean direct)
 {
     long i;
     if (!r->csTable || direct != (g.depth != 8)) return controlErr;
@@ -251,7 +251,7 @@ static OSStatus SetEntries(const VDSetEntryRecord *r, Boolean direct)
 }
 
 /* ---- Control and Status ---- */
-static OSStatus Control(short code, void *p)
+static OSStatus DoControl(short code, void *p)
 {
     switch (code) {
     case cscKillIO:
@@ -273,11 +273,11 @@ static OSStatus Control(short code, void *p)
         return noErr;
     }
     case cscSetEntries:
-        return SetEntries(p, false);
+        return PutEntries(p, false);
     case cscDirectSetEntries:
-        return SetEntries(p, true);
+        return PutEntries(p, true);
     case cscSetGamma:
-        SetGamma((const GammaTbl *)((VDGammaRecord *)p)->csGTable);
+        LoadGamma((const GammaTbl *)((VDGammaRecord *)p)->csGTable);
         return noErr;
     case cscGrayPage:
         if (((VDPageInfo *)p)->csPage != 0) return paramErr;
@@ -296,7 +296,7 @@ static OSStatus Control(short code, void *p)
     }
 }
 
-static OSStatus Status(short code, void *p)
+static OSStatus DoStatus(short code, void *p)
 {
     switch (code) {
     case cscGetMode: {
@@ -410,7 +410,7 @@ DriverDescription TheDriverDescription = {
     { 1, { { kServiceCategoryNdrvDriver, kNdrvTypeIsVideo, { 1, 0, developStage, 1 } } } }
 };
 
-static OSStatus Gestalt(DriverGestaltParam *pb)
+static OSStatus DriverGestaltCall(DriverGestaltParam *pb)
 {
     switch (pb->driverGestaltSelector) {
     case kdgSync:               pb->driverGestaltResponse = 1; break;
@@ -430,22 +430,22 @@ OSStatus DoDriverIO(AddressSpaceID space, IOCommandID id, IOCommandContents cont
     OSStatus err;
     (void)space;
     switch (code) {
-    case kInitializeCommand:    err = Initialize(&contents.initialInfo->deviceEntry); break;
-    case kReplaceCommand:       err = Initialize(&contents.replaceInfo->deviceEntry); break;
+    case kInitializeCommand:    err = InitVideo(&contents.initialInfo->deviceEntry); break;
+    case kReplaceCommand:       err = InitVideo(&contents.replaceInfo->deviceEntry); break;
     case kFinalizeCommand:
-    case kSupersededCommand:    err = Close(); break;
-    case kOpenCommand:          err = Open(); break;
+    case kSupersededCommand:    err = CloseVideo(); break;
+    case kOpenCommand:          err = OpenVideo(); break;
     case kCloseCommand:         err = noErr; break;      /* the screen stays in use */
     case kKillIOCommand:        err = noErr; break;
     case kControlCommand: {
         CntrlParam *pb = (CntrlParam *)contents.pb;
-        err = Control(pb->csCode, *(void **)pb->csParam);
+        err = DoControl(pb->csCode, *(void **)pb->csParam);
         break;
     }
     case kStatusCommand: {
         CntrlParam *pb = (CntrlParam *)contents.pb;
-        err = pb->csCode == kDriverGestaltCode ? Gestalt((DriverGestaltParam *)pb)
-                                               : Status(pb->csCode, *(void **)pb->csParam);
+        err = pb->csCode == kDriverGestaltCode ? DriverGestaltCall((DriverGestaltParam *)pb)
+                                               : DoStatus(pb->csCode, *(void **)pb->csParam);
         break;
     }
     default:                    err = paramErr; break;

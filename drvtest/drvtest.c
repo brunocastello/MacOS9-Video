@@ -68,7 +68,7 @@ static OSStatus Switch(long depthMode)
     VDSwitchInfoRec s;
     OSStatus err;
     s.csMode = (unsigned short)depthMode; s.csData = kModeID; s.csPage = 0; s.csBaseAddr = 0;
-    err = Control(cscSwitchMode, &s);
+    err = DoControl(cscSwitchMode, &s);
     Log("switch to mode", depthMode); Log("  result", err);
     return err;
 }
@@ -84,19 +84,19 @@ static void Run(void)
     long i, depth, err;
 
     if (!FindPanel(&panel)) { Log("panel node not found", 0); return; }
-    err = Initialize(&panel);
+    err = InitVideo(&panel);
     Log("initialize", err);
     if (err) return;
     Log("width", g.width); Log("height", g.height); Log("pitch", g.pitch); Log("offset", g.offset); Log("depth", g.depth);
     if (g.depth != 32) { Log("not in millions: stopping", 0); return; }
     resolution.csPreviousDisplayModeID = kDisplayModeIDFindFirstResolution;
-    Log("next resolution", Status(cscGetNextResolution, &resolution));
+    Log("next resolution", DoStatus(cscGetNextResolution, &resolution));
     for (depth = kDepthMode1; depth <= kDepthMode3; depth++) {
         parameters.csDisplayModeID = kModeID; parameters.csDepthMode = (DepthMode)depth; parameters.csVPBlockPtr = &block;
-        Log("video parameters", Status(cscGetVideoParameters, &parameters));
+        Log("video parameters", DoStatus(cscGetVideoParameters, &parameters));
         Log("  row bytes", block.vpRowBytes); Log("  pixel size", block.vpPixelSize);
     }
-    Log("open", Open());
+    Log("open", OpenVideo());
     Log("interrupt service", g.vbl != 0);
 
     HideCursor();
@@ -110,13 +110,13 @@ static void Run(void)
             colors[i].rgb.blue = i >= 64 ? v : 0;
         }
         entries.csStart = 0; entries.csCount = 127; entries.csTable = colors;
-        Log("set entries", Control(cscSetEntries, &entries));
+        Log("set entries", DoControl(cscSetEntries, &entries));
         Draw(8);
         Wait();
     }
     (void)Switch(kDepthMode3);
     Log("frames counted", g.frames);
-    Log("close", Close());
+    Log("close", CloseVideo());
     ShowCursor();
     PaintBehind(FrontWindow(), GetGrayRgn());
     DrawMenuBar();
