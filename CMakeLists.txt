@@ -19,3 +19,6 @@ add_application(VideoProbe probe/probe.c TYPE "APPL" CREATOR "VidP")
 target_link_libraries(VideoProbe NameRegistryLib)
 
 add_application(DriverCheck check/check.c TYPE "APPL" CREATOR "VidC")
+
+add_application(ColorFix check/colorfix.c TYPE "APPL" CREATOR "VidF")
+target_link_libraries(ColorFix NameRegistryLib DriverServicesLib VideoServicesLib)

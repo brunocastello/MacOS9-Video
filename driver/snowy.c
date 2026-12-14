@@ -37,7 +37,8 @@ static struct {
     long width, height, pitch, offset;      /* pitch in pixels, offset of the picture in the memory */
     long depth;                             /* 8, 15 or 32 */
     UInt32 surface;
-    UInt32 offsetControl, info[8];          /* as Open Firmware left them */
+    UInt32 offsetControl, lower[8], upper[8], info[8];      /* as Open Firmware left them */
+    Boolean moved[8];
     Boolean linear;
     UInt8 gamma[3][256], clut[256][3];
     InterruptServiceIDType vbl;
@@ -97,16 +98,22 @@ static void Swapping(long depth)
     SetReg(SURFACE_CNTL, (g.surface & ~kSwapFields) | (depth == 32 ? kSwap32 : depth == 15 ? kSwap16 : 0));
 }
 
+/* A region that covers the screen is moved out of the way: inside one, the region's own byte swapping rules
+ * and the depth's setting in SURFACE_CNTL is ignored. The unused regions are 0 to 0x1F, so is this one then. */
 static void MakeLinear(void)
 {
     int n;
     if (g.linear) return;
     Swapping(g.depth);
     for (n = 0; n < 8; n++) {
-        g.info[n] = 0;
-        if (Reg(SURFACE_INFO(n)) && Reg(SURFACE_LOWER(n)) <= (UInt32)g.offset && (UInt32)g.offset <= Reg(SURFACE_UPPER(n))) {
-            g.info[n] = Reg(SURFACE_INFO(n));
+        g.lower[n] = Reg(SURFACE_LOWER(n));
+        g.upper[n] = Reg(SURFACE_UPPER(n));
+        g.info[n] = Reg(SURFACE_INFO(n));
+        g.moved[n] = g.lower[n] <= (UInt32)g.offset && (UInt32)g.offset <= g.upper[n];
+        if (g.moved[n]) {
             SetReg(SURFACE_INFO(n), 0);
+            SetReg(SURFACE_LOWER(n), 0);
+            SetReg(SURFACE_UPPER(n), 0x1F);
         }
     }
     g.offsetControl = Reg(CRTC_OFFSET_CNTL);
@@ -121,7 +128,11 @@ static void RestoreTiling(void)
     if (!g.linear) return;
     SetReg(CRTC_OFFSET_CNTL, g.offsetControl);
     for (n = 0; n < 8; n++)
-        if (g.info[n]) SetReg(SURFACE_INFO(n), g.info[n]);
+        if (g.moved[n]) {
+            SetReg(SURFACE_LOWER(n), g.lower[n]);
+            SetReg(SURFACE_UPPER(n), g.upper[n]);
+            SetReg(SURFACE_INFO(n), g.info[n]);
+        }
     SetReg(SURFACE_CNTL, g.surface);
     g.linear = false;
 }
@@ -367,8 +378,7 @@ static OSStatus DoControl(short code, void *p)
     case cscSetEntries:
         return PutEntries(p, false);
     case cscDirectSetEntries:
-        /* left alone while we learn what Mac OS passes here: the palette keeps the gamma curves */
-        return g.depth == 8 ? controlErr : noErr;
+        return PutEntries(p, true);
     case cscSetGamma:
         LoadGamma((const GammaTbl *)((VDGammaRecord *)p)->csGTable);
         return noErr;
