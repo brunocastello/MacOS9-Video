@@ -1,5 +1,12 @@
 # MacOS9-Video
 
+> [!CAUTION]
+> ### 🤖 AI-Generated Code Ahead
+> **This entire repository was crafted with the help of AI.**
+>
+> If you are allergic to neural networks, synthesized functions, or autocomplete on steroids, **this repository is not for you**.
+> You are kindly invited to close this page and write your code line-by-line in `ed` or `vim`. Everyone else, enjoy!
+
 Video driver (ndrv) for the ATI Mobility Radeon 9550 (`ATY,M12` / `ATY,Snowy`) of the 12" iBook G4 mid 2005
 (PowerBook6,7) under Mac OS 9.2.2: 1024x768, 800x600, 640x480 and 512x384, each in 256, thousands and millions
 of colors. The external output keeps the ROM's own basic driver.
