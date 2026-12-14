@@ -40,7 +40,7 @@ jobs:
               tc=/Retro68-build/toolchain/powerpc-apple-macos/cmake/retroppc.toolchain.cmake
               cmake -S . -B /tmp/build -DCMAKE_TOOLCHAIN_FILE="$tc"
               cmake --build /tmp/build
-              cp /tmp/build/ColorFix.bin /tmp/build/DriverCheck.bin /tmp/build/VideoProbe.bin /tmp/build/DriverTest.bin /tmp/build/snowy.pef out/
+              cp /tmp/build/ScaleTest.bin /tmp/build/ColorFix.bin /tmp/build/DriverCheck.bin /tmp/build/VideoProbe.bin /tmp/build/DriverTest.bin /tmp/build/snowy.pef out/
             '
           ls -l out
 

@@ -22,3 +22,6 @@ add_application(DriverCheck check/check.c TYPE "APPL" CREATOR "VidC")
 
 add_application(ColorFix check/colorfix.c TYPE "APPL" CREATOR "VidF")
 target_link_libraries(ColorFix NameRegistryLib DriverServicesLib VideoServicesLib)
+
+add_application(ScaleTest check/scaletest.c TYPE "APPL" CREATOR "VidS")
+target_link_libraries(ScaleTest NameRegistryLib DriverServicesLib VideoServicesLib)
