@@ -10,6 +10,7 @@
 #include <NameRegistry.h>
 #include <Devices.h>
 #include <Errors.h>
+#include "diag.h"
 
 #define CRTC_GEN_CNTL   0x0050
 #define PALETTE_INDEX   0x00B0
@@ -45,6 +46,8 @@ static struct {
     volatile long frames;
     Boolean gray;
 } g;
+
+static Diag gDiag;
 
 static struct { GammaTbl head; UInt8 more[3 * 256]; } gGammaCopy;
 
@@ -297,9 +300,51 @@ static OSStatus PutEntries(const VDSetEntryRecord *r, Boolean direct)
     return noErr;
 }
 
+/* ---- what was asked, for DriverCheck ---- */
+static unsigned long Packed(const RGBColor *c)
+{
+    return ((unsigned long)(c->red >> 8) << 16) | (c->green & 0xFF00) | (c->blue >> 8);
+}
+static void Note(short code, const void *p)
+{
+    DiagRecord *d = &gDiag.record[gDiag.calls++ % kDiagSlots];
+    d->code = code;
+    d->depth = (short)g.depth;
+    d->a = d->b = 0;
+    d->s0 = d->s1 = d->s2 = 0;
+    if (code == cscSetEntries || code == cscDirectSetEntries) {
+        const VDSetEntryRecord *r = p;
+        d->a = r->csStart;
+        d->b = r->csCount;
+        if (r->csTable && r->csCount >= 0 && r->csCount <= 255) {
+            d->s0 = Packed(&r->csTable[0].rgb);
+            d->s1 = Packed(&r->csTable[r->csCount / 2].rgb);
+            d->s2 = Packed(&r->csTable[r->csCount].rgb);
+        }
+    } else if (code == cscSetGamma) {
+        const GammaTbl *t = (const GammaTbl *)((const VDGammaRecord *)p)->csGTable;
+        if (t) {
+            d->a = ((long)t->gChanCnt << 16) | (UInt16)t->gDataCnt;
+            d->b = ((long)t->gDataWidth << 16) | (UInt16)t->gFormulaSize;
+            if (t->gDataWidth == 8 && t->gDataCnt == 256) {
+                const UInt8 *data = (const UInt8 *)t->gFormulaData + t->gFormulaSize;
+                long last = t->gChanCnt == 3 ? 2 : 0;
+                d->s0 = ((unsigned long)data[0] << 16) | ((unsigned long)data[128] << 8) | data[255];
+                d->s1 = ((unsigned long)data[last / 2 * 256] << 16) | ((unsigned long)data[last / 2 * 256 + 128] << 8) | data[last / 2 * 256 + 255];
+                d->s2 = ((unsigned long)data[last * 256] << 16) | ((unsigned long)data[last * 256 + 128] << 8) | data[last * 256 + 255];
+            }
+        }
+    } else if (code == cscSetMode) {
+        d->a = ((const VDPageInfo *)p)->csMode;
+    } else if (code == cscSwitchMode) {
+        d->a = ((const VDSwitchInfoRec *)p)->csMode;
+    }
+}
+
 /* ---- Control and Status ---- */
 static OSStatus DoControl(short code, void *p)
 {
+    Note(code, p);
     switch (code) {
     case cscKillIO:
         return noErr;
@@ -322,7 +367,8 @@ static OSStatus DoControl(short code, void *p)
     case cscSetEntries:
         return PutEntries(p, false);
     case cscDirectSetEntries:
-        return PutEntries(p, true);
+        /* left alone while we learn what Mac OS passes here: the palette keeps the gamma curves */
+        return g.depth == 8 ? controlErr : noErr;
     case cscSetGamma:
         LoadGamma((const GammaTbl *)((VDGammaRecord *)p)->csGTable);
         return noErr;
@@ -346,6 +392,21 @@ static OSStatus DoControl(short code, void *p)
 static OSStatus DoStatus(short code, void *p)
 {
     switch (code) {
+    case kDiagCode: {
+        Diag *to = *(Diag **)&p;
+        gDiag.genControl = Reg(CRTC_GEN_CNTL);
+        gDiag.surfaceControl = Reg(SURFACE_CNTL);
+        gDiag.offsetControl = Reg(CRTC_OFFSET_CNTL);
+        gDiag.surfaceInfo7 = Reg(SURFACE_INFO(7));
+        gDiag.depth = (short)g.depth;
+        {
+            const UInt8 *from = (const UInt8 *)&gDiag;
+            UInt8 *out = (UInt8 *)to;
+            long i;
+            for (i = 0; i < (long)sizeof(Diag); i++) out[i] = from[i];
+        }
+        return noErr;
+    }
     case cscGetMode: {
         VDPageInfo *v = p;
         v->csMode = ModeOf(g.depth); v->csPage = 0; v->csBaseAddr = Base();

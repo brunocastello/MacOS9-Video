@@ -17,3 +17,5 @@ target_link_libraries(DriverTest NameRegistryLib DriverServicesLib VideoServices
 
 add_application(VideoProbe probe/probe.c TYPE "APPL" CREATOR "VidP")
 target_link_libraries(VideoProbe NameRegistryLib)
+
+add_application(DriverCheck check/check.c TYPE "APPL" CREATOR "VidC")
