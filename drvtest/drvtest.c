@@ -1,5 +1,5 @@
 /* DriverTest: runs the video driver's own code inside an application, before it goes into the ROM.
- * Shows thousands, then 256 colors, then returns to millions. Log: "Driver Test" on the desktop.
+ * Shows millions, thousands and 256 colors, then puts the desktop back. Log: "Driver Test" on the desktop.
  * Written with the help of Claude (Anthropic). */
 #include <Quickdraw.h>
 #include <Fonts.h>
@@ -44,23 +44,31 @@ static int FindPanel(RegEntryID *entry)
     return found;
 }
 
-/* four bands, red green blue gray, drawn the way QuickDraw stores each depth */
+/* Four bands (red, green, blue, gray) crossed by thin white diagonals and vertical lines. Each row is
+ * written 32 bits at a time, as QuickDraw fills: wrong tiling or byte order breaks the lines. */
 static void Draw(long depth)
 {
-    long x, y, row = RowBytes(depth);
+    static UInt32 row[1024];
+    long x, y, i, bytes = RowBytes(depth);
     for (y = 0; y < g.height; y++) {
-        char *line = Base() + y * row;
         int band = (int)(y * 4 / g.height);
+        volatile UInt32 *line = (volatile UInt32 *)(Base() + y * bytes);
         for (x = 0; x < g.width; x++) {
             long step = x * 32 / g.width;
-            if (depth == 8) ((volatile UInt8 *)line)[x] = (UInt8)(band * 32 + step);
-            else {
+            int white = (x + y) % 96 == 0 || x % 128 == 0;
+            if (depth == 8) ((UInt8 *)row)[x] = (UInt8)(white ? 127 : band * 32 + step);
+            else if (depth == 15) {
                 UInt16 v = (UInt16)step;
-                ((volatile UInt16 *)line)[x] = (UInt16)(band == 0 ? v << 10 : band == 1 ? v << 5 : band == 2 ? v
-                                                        : (v << 10) | (v << 5) | v);
+                ((UInt16 *)row)[x] = (UInt16)(white ? 0x7FFF : band == 0 ? v << 10 : band == 1 ? v << 5 : band == 2 ? v
+                                                                : (v << 10) | (v << 5) | v);
+            } else {
+                UInt32 v = (UInt32)step * 8 + 7;
+                row[x] = white ? 0x00FFFFFFUL : band == 0 ? v << 16 : band == 1 ? v << 8 : band == 2 ? v : v * 0x010101UL;
             }
         }
+        for (i = 0; i < bytes / 4; i++) line[i] = row[i];
     }
+    __asm__ volatile("eieio");
 }
 
 static OSStatus Switch(long depthMode)
@@ -100,6 +108,8 @@ static void Run(void)
     Log("interrupt service", g.vbl != 0);
 
     HideCursor();
+    Draw(32);
+    Wait();
     if (!Switch(kDepthMode2)) { Draw(15); Wait(); }
     if (!Switch(kDepthMode1)) {
         for (i = 0; i < 128; i++) {

@@ -21,6 +21,12 @@
 #define SURFACE_CNTL    0x0B00
 #define kSwapFields     0x00F00000UL        /* SURFACE_CNTL: byte swapping of both memory windows */
 #define kSwap16         0x00500000UL
+#define kSwap32         0x00A00000UL
+#define CRTC_OFFSET_CNTL 0x0228
+#define kTiled          0x00008200UL        /* CRTC_OFFSET_CNTL: the screen is read in tiles */
+#define SURFACE_LOWER(n) (0x0B04 + (n) * 0x10)
+#define SURFACE_UPPER(n) (0x0B08 + (n) * 0x10)
+#define SURFACE_INFO(n)  (0x0B0C + (n) * 0x10)
 #define kModeID         1                   /* the only resolution */
 #define kFrameMs        16
 
@@ -30,6 +36,8 @@ static struct {
     long width, height, pitch, offset;      /* pitch in pixels, offset of the picture in the memory */
     long depth;                             /* 8, 15 or 32 */
     UInt32 surface;
+    UInt32 offsetControl, info[8];          /* as Open Firmware left them */
+    Boolean linear;
     UInt8 gamma[3][256], clut[256][3];
     InterruptServiceIDType vbl;
     TimerID timer;
@@ -79,11 +87,47 @@ static void FillGray(long depth)
     __asm__ volatile("eieio");
 }
 
+/* Open Firmware leaves the screen tiled, with a surface region that rearranges and byte swaps the
+ * processor's accesses for 32 bits. Other depths need plain rows, so the tiling goes away. */
+static void Swapping(long depth)
+{
+    SetReg(SURFACE_CNTL, (g.surface & ~kSwapFields) | (depth == 32 ? kSwap32 : depth == 15 ? kSwap16 : 0));
+}
+
+static void MakeLinear(void)
+{
+    int n;
+    if (g.linear) return;
+    Swapping(g.depth);
+    for (n = 0; n < 8; n++) {
+        g.info[n] = 0;
+        if (Reg(SURFACE_INFO(n)) && Reg(SURFACE_LOWER(n)) <= (UInt32)g.offset && (UInt32)g.offset <= Reg(SURFACE_UPPER(n))) {
+            g.info[n] = Reg(SURFACE_INFO(n));
+            SetReg(SURFACE_INFO(n), 0);
+        }
+    }
+    g.offsetControl = Reg(CRTC_OFFSET_CNTL);
+    SetReg(CRTC_OFFSET_CNTL, g.offsetControl & ~kTiled);
+    g.linear = true;
+    FillGray(g.depth);
+}
+
+static void RestoreTiling(void)
+{
+    int n;
+    if (!g.linear) return;
+    SetReg(CRTC_OFFSET_CNTL, g.offsetControl);
+    for (n = 0; n < 8; n++)
+        if (g.info[n]) SetReg(SURFACE_INFO(n), g.info[n]);
+    SetReg(SURFACE_CNTL, g.surface);
+    g.linear = false;
+}
+
 static void SetDepth(long depth)
 {
     UInt32 format = depth == 8 ? 0x200 : depth == 15 ? 0x300 : 0x600;
     g.depth = depth;
-    SetReg(SURFACE_CNTL, (g.surface & ~kSwapFields) | (depth == 15 ? kSwap16 : 0));
+    Swapping(depth);
     FillGray(depth);
     SetReg(CRTC_GEN_CNTL, (Reg(CRTC_GEN_CNTL) & ~0xF00UL) | format);
     LoadPalette();
@@ -172,6 +216,7 @@ static OSStatus InitVideo(const RegEntryID *node)
         g.clut[i][0] = g.clut[i][1] = g.clut[i][2] = (UInt8)i;
     }
     g.vbl = 0;
+    g.linear = false;
     g.running = g.interrupts = g.gray = false;
     g.frames = 0;
     return noErr;
@@ -180,6 +225,7 @@ static OSStatus InitVideo(const RegEntryID *node)
 static OSStatus OpenVideo(void)
 {
     if (g.running) return noErr;
+    MakeLinear();
     if (VSLNewInterruptService(&g.node, kVBLInterruptServiceType, &g.vbl) != noErr) g.vbl = 0;
     g.running = g.interrupts = true;
     Schedule();
@@ -194,6 +240,7 @@ static OSStatus CloseVideo(void)
     (void)CancelTimer(g.timer, &remaining);
     if (g.vbl) (void)VSLDisposeInterruptService(g.vbl);
     g.vbl = 0;
+    RestoreTiling();
     return noErr;
 }
 
