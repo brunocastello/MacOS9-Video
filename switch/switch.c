@@ -128,63 +128,52 @@ static void DrawThousands(void)
     }
     __asm__ volatile("eieio");
 }
-static void Draw256(void)
+/* one or two black squares at the top left say which of the two tries is on screen */
+static void Mark(int count)
 {
     long x, y;
-    for (y = 0; y < H; y++) {
-        volatile UInt8 *line = gMemory + kPage + y * W;
-        for (x = 0; x < W; x++) line[x] = (UInt8)((y / (H / 4)) * 64 + x / (W / 64));
-    }
+    int i;
+    for (i = 0; i < count; i++)
+        for (y = 30; y < 90; y++)
+            for (x = 0; x < 60; x++)
+                ((volatile UInt16 *)(gMemory + kPage))[y * W + 30 + i * 90 + x] = 0;
     __asm__ volatile("eieio");
 }
 
-static void Run(void)
+/* shows the picture with one byte swapping register changed, then puts everything back */
+static void Try(int number, UInt32 where, UInt32 bits)
 {
-    static UInt32 palette[256];
-    UInt32 gen = Reg(CRTC_GEN_CNTL), config = Reg(CONFIG_CNTL), offset = Reg(CRTC_OFFSET);
-    UInt32 other = config & ~0xFUL;
-    int i, swapped;
-
-    Log("CRTC_GEN_CNTL", gen); Log("CONFIG_CNTL", config); Log("CRTC_OFFSET", offset);
-    Log("SURFACE_CNTL", Reg(SURFACE_CNTL)); Log("DAC_CNTL2", Reg(DAC_CNTL2));
-    if ((gen & 0xF00) != 0x600 || Reg(H_TOTAL_DISP) >> 16 != 0x7F || Reg(V_TOTAL_DISP) >> 16 != 0x2FF ||
-        Reg(CRTC_PITCH) != 0x80 || (Reg(DAC_CNTL2) & 0x20)) {
-        Put("not the expected state: nothing was changed"); End();
-        return;
-    }
-    swapped = (config & 3) == 2;                /* 32 bit swapping now: then change it with the depth */
-
-    for (i = 0; i < 256; i++) { Write32LE(PALETTE_INDEX, (UInt32)i << 16); palette[i] = Reg(PALETTE_DATA); }
-    HideCursor();
-
-    Put("thousands: start"); End();
+    UInt32 gen = Reg(CRTC_GEN_CNTL), offset = Reg(CRTC_OFFSET), before = Reg(where);
+    Log("try", (UInt32)number); Log("register", where); Log("was", before);
+    Write32LE(where, before | bits);
+    Log("is", Reg(where));
     DrawThousands();
-    if (swapped) Write32LE(CONFIG_CNTL, other | 0x5);       /* 16 bit */
-    DrawThousands();
+    Mark(number);
     Write32LE(CRTC_OFFSET, kPage);
     Write32LE(CRTC_GEN_CNTL, (gen & ~0xF00UL) | 0x300);     /* 555 */
     Wait();
     Write32LE(CRTC_GEN_CNTL, gen);
     Write32LE(CRTC_OFFSET, offset);
-    Write32LE(CONFIG_CNTL, config);
-    Put("thousands: restored"); End();
+    Write32LE(where, before);
+    Put("restored"); End();
+}
 
-    Put("256: start"); End();
-    if (swapped) Write32LE(CONFIG_CNTL, other);             /* bytes need no swapping */
-    Draw256();
-    for (i = 0; i < 256; i++) {
-        UInt32 v = (UInt32)(i & 63) * 4 + 3;
-        Write32LE(PALETTE_INDEX, (UInt32)i);
-        Write32LE(PALETTE_DATA, i < 64 ? v << 16 : i < 128 ? v << 8 : i < 192 ? v : v * 0x010101UL);
+static void Run(void)
+{
+    static const UInt16 also[] = { 0x0054, 0x0130, 0x027C, 0x0228, 0x0B00, 0x0B1C, 0x0B2C };
+    UInt32 gen = Reg(CRTC_GEN_CNTL), t;
+    int i;
+    Log("CRTC_GEN_CNTL", gen); Log("CONFIG_CNTL", Reg(CONFIG_CNTL));
+    for (i = 0; i < 7; i++) Log("register and value", ((UInt32)also[i] << 16)), Log("    ", Reg(also[i]));
+    if ((gen & 0xF00) != 0x600 || Reg(H_TOTAL_DISP) >> 16 != 0x7F || Reg(V_TOTAL_DISP) >> 16 != 0x2FF ||
+        Reg(CRTC_PITCH) != 0x80) {
+        Put("not the expected state: nothing was changed"); End();
+        return;
     }
-    Write32LE(CRTC_OFFSET, kPage);
-    Write32LE(CRTC_GEN_CNTL, (gen & ~0xF00UL) | 0x200);     /* indexed */
-    Wait();
-    Write32LE(CRTC_GEN_CNTL, gen);
-    Write32LE(CRTC_OFFSET, offset);
-    Write32LE(CONFIG_CNTL, config);
-    for (i = 0; i < 256; i++) { Write32LE(PALETTE_INDEX, (UInt32)i); Write32LE(PALETTE_DATA, palette[i]); }
-    Put("256: restored"); End();
+    HideCursor();
+    Try(1, CONFIG_CNTL, 0x00000005UL);          /* both memory windows swap 16 bit */
+    Delay(3 * 60, &t);
+    Try(2, SURFACE_CNTL, 0x00500000UL);         /* the same, asked of the surface unit */
     ShowCursor();
 }
 
