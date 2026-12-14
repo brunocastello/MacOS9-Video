@@ -11,17 +11,3 @@ set_target_properties(snowy PROPERTIES
 target_link_libraries(snowy DriverServicesLib NameRegistryLib VideoServicesLib)
 add_custom_command(OUTPUT snowy.pef COMMAND ${MAKE_PEF} libsnowy.so -o snowy.pef DEPENDS snowy)
 add_custom_target(snowypef ALL DEPENDS snowy.pef)
-
-add_application(DriverTest drvtest/drvtest.c TYPE "APPL" CREATOR "VidD")
-target_link_libraries(DriverTest NameRegistryLib DriverServicesLib VideoServicesLib)
-
-add_application(VideoProbe probe/probe.c TYPE "APPL" CREATOR "VidP")
-target_link_libraries(VideoProbe NameRegistryLib)
-
-add_application(DriverCheck check/check.c TYPE "APPL" CREATOR "VidC")
-
-add_application(ColorFix check/colorfix.c TYPE "APPL" CREATOR "VidF")
-target_link_libraries(ColorFix NameRegistryLib DriverServicesLib VideoServicesLib)
-
-add_application(ScaleTest check/scaletest.c TYPE "APPL" CREATOR "VidS")
-target_link_libraries(ScaleTest NameRegistryLib DriverServicesLib VideoServicesLib)
