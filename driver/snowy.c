@@ -1,6 +1,6 @@
 /* Video driver for the ATI Mobility Radeon 9550 (ATY,M12) of the 12" iBook G4 mid 2005, Mac OS 9.
- * One resolution (the one Open Firmware left), three depths: 256, thousands, millions.
- * It changes only the pixel format, the byte swapping and the palette; timings are never touched.
+ * The panel's own resolution and three smaller ones that the card's scaler stretches over it; each in 256,
+ * thousands and millions. The panel's timings are never touched.
  * Written with the help of Claude (Anthropic). */
 #include <VideoServices.h>
 #include <Video.h>
@@ -28,13 +28,18 @@
 #define SURFACE_LOWER(n) (0x0B04 + (n) * 0x10)
 #define SURFACE_UPPER(n) (0x0B08 + (n) * 0x10)
 #define SURFACE_INFO(n)  (0x0B0C + (n) * 0x10)
-#define kModeID         1                   /* the only resolution */
+#define FP_HORZ_STRETCH 0x028C
+#define FP_VERT_STRETCH 0x0290
+#define kStretch        ((1UL << 25) | (1UL << 26))     /* enable, blend */
+#define kModes          4                   /* display mode IDs 1..kModes; 1 is the panel's own */
 #define kFrameMs        16
 
 static struct {
     volatile UInt8 *regs, *memory;
     RegEntryID node;
-    long width, height, pitch, offset;      /* pitch in pixels, offset of the picture in the memory */
+    long width, height, pitch, offset;      /* of the panel; pitch in pixels, offset of the picture in the memory */
+    long mode;                              /* display mode ID in use */
+    UInt32 stretchH, stretchV;              /* the scaler as Open Firmware left it */
     long depth;                             /* 8, 15 or 32 */
     UInt32 surface;
     UInt32 offsetControl, lower[8], upper[8], info[8];      /* as Open Firmware left them */
@@ -77,6 +82,29 @@ static void LoadPalette(void)
     for (i = 0; i < 256; i++)
         if (g.depth == 8) Color(i, g.gamma[0][g.clut[i][0]], g.gamma[1][g.clut[i][1]], g.gamma[2][g.clut[i][2]]);
         else Color(i, g.gamma[0][i], g.gamma[1][i], g.gamma[2][i]);
+}
+
+/* every resolution keeps the panel's row length, so a change of resolution is only the scaler's business */
+static const struct { short width, height; UInt32 timing; } kResolution[kModes] = {
+    { 0, 0, timingVESA_1024x768_60hz },     /* the panel itself */
+    { 800, 600, timingVESA_800x600_60hz },
+    { 640, 480, timingAppleVGA_640x480_60hz },
+    { 512, 384, timingApple_512x384_60hz },
+};
+static long Width(long mode) { return mode == 1 ? g.width : kResolution[mode - 1].width; }
+static long Height(long mode) { return mode == 1 ? g.height : kResolution[mode - 1].height; }
+static Boolean Offered(long mode) { return mode >= 1 && mode <= kModes && Width(mode) <= g.width && Height(mode) <= g.height; }
+
+static void Stretch(long mode)
+{
+    g.mode = mode;
+    if (mode == 1) {
+        SetReg(FP_HORZ_STRETCH, g.stretchH);
+        SetReg(FP_VERT_STRETCH, g.stretchV);
+    } else {
+        SetReg(FP_HORZ_STRETCH, ((UInt32)(g.width / 8 - 1) << 16) | (UInt32)((Width(mode) * 4096 + g.width / 2) / g.width) | kStretch);
+        SetReg(FP_VERT_STRETCH, ((UInt32)(g.height - 1) << 12) | (UInt32)((Height(mode) * 4096 + g.height / 2) / g.height) | kStretch);
+    }
 }
 
 static long RowBytes(long depth) { return g.pitch * (depth == 8 ? 1 : depth == 15 ? 2 : 4); }
@@ -126,6 +154,7 @@ static void RestoreTiling(void)
 {
     int n;
     if (!g.linear) return;
+    Stretch(1);
     SetReg(CRTC_OFFSET_CNTL, g.offsetControl);
     for (n = 0; n < 8; n++)
         if (g.moved[n]) {
@@ -224,6 +253,9 @@ static OSStatus InitVideo(const RegEntryID *node)
     g.surface = Reg(SURFACE_CNTL);
     format = (Reg(CRTC_GEN_CNTL) >> 8) & 0xF;
     g.depth = format == 2 ? 8 : format == 3 ? 15 : 32;
+    g.stretchH = Reg(FP_HORZ_STRETCH);
+    g.stretchV = Reg(FP_VERT_STRETCH);
+    g.mode = 1;
     if (g.pitch < g.width) return paramErr;
     for (i = 0; i < 256; i++) {
         g.gamma[0][i] = g.gamma[1][i] = g.gamma[2][i] = (UInt8)i;
@@ -349,6 +381,7 @@ static void Note(short code, const void *p)
         d->a = ((const VDPageInfo *)p)->csMode;
     } else if (code == cscSwitchMode) {
         d->a = ((const VDSwitchInfoRec *)p)->csMode;
+        d->b = (long)((const VDSwitchInfoRec *)p)->csData;
     }
 }
 
@@ -370,8 +403,12 @@ static OSStatus DoControl(short code, void *p)
     case cscSwitchMode: {
         VDSwitchInfoRec *v = p;
         long depth = DepthOf(v->csMode);
-        if (!depth || v->csData != kModeID || v->csPage != 0) return paramErr;
+        if (!depth || !Offered((long)v->csData) || v->csPage != 0) return paramErr;
         if (depth != g.depth) SetDepth(depth);
+        if ((long)v->csData != g.mode) {
+            FillGray(g.depth);
+            Stretch((long)v->csData);
+        }
         v->csBaseAddr = Base();
         return noErr;
     }
@@ -425,7 +462,7 @@ static OSStatus DoStatus(short code, void *p)
     case cscGetCurMode:
     case cscGetPreferredConfiguration: {
         VDSwitchInfoRec *v = p;
-        v->csMode = ModeOf(g.depth); v->csData = kModeID; v->csPage = 0; v->csBaseAddr = Base();
+        v->csMode = ModeOf(g.depth); v->csData = g.mode; v->csPage = 0; v->csBaseAddr = Base();
         return noErr;
     }
     case cscGetEntries: {
@@ -469,25 +506,29 @@ static OSStatus DoStatus(short code, void *p)
     }
     case cscGetModeTiming: {
         VDTimingInfoRec *v = p;
-        if (v->csTimingMode != kModeID) return paramErr;
+        if (!Offered((long)v->csTimingMode)) return paramErr;
         v->csTimingFormat = kDeclROMtables;
-        v->csTimingData = timingVESA_1024x768_60hz;
-        v->csTimingFlags = (1 << kModeValid) | (1 << kModeSafe) | (1 << kModeDefault);
+        v->csTimingData = kResolution[v->csTimingMode - 1].timing;
+        v->csTimingFlags = (1 << kModeValid) | (1 << kModeSafe) | (v->csTimingMode == 1 ? 1 << kModeDefault : 0);
         return noErr;
     }
     case cscGetNextResolution: {
         VDResolutionInfoRec *v = p;
         UInt32 previous = (UInt32)v->csPreviousDisplayModeID;
-        if (previous == (UInt32)kDisplayModeIDFindFirstResolution || previous == (UInt32)kDisplayModeIDCurrent) {
-            v->csDisplayModeID = kModeID;
-            v->csHorizontalPixels = g.width;
-            v->csVerticalLines = g.height;
-            v->csRefreshRate = 60L << 16;
-            v->csMaxDepthMode = kDepthMode3;
-        } else if (previous == kModeID) {
+        long next;
+        if (previous == (UInt32)kDisplayModeIDFindFirstResolution) next = 1;
+        else if (previous == (UInt32)kDisplayModeIDCurrent) next = g.mode;
+        else if (previous >= 1 && previous <= kModes) next = (long)previous + 1;
+        else return paramErr;
+        while (next <= kModes && !Offered(next)) next++;
+        if (next > kModes) {
             v->csDisplayModeID = kDisplayModeIDNoMoreResolutions;
         } else {
-            return paramErr;
+            v->csDisplayModeID = next;
+            v->csHorizontalPixels = Width(next);
+            v->csVerticalLines = Height(next);
+            v->csRefreshRate = 60L << 16;
+            v->csMaxDepthMode = kDepthMode3;
         }
         return noErr;
     }
@@ -495,11 +536,12 @@ static OSStatus DoStatus(short code, void *p)
         VDVideoParametersInfoRec *v = p;
         VPBlock *b = (VPBlock *)v->csVPBlockPtr;
         long depth = DepthOf(v->csDepthMode);
-        if (!depth || v->csDisplayModeID != kModeID) return paramErr;
+        if (!depth || !Offered((long)v->csDisplayModeID)) return paramErr;
         b->vpBaseOffset = 0;
         b->vpRowBytes = (short)RowBytes(depth);
         b->vpBounds.top = 0; b->vpBounds.left = 0;
-        b->vpBounds.bottom = (short)g.height; b->vpBounds.right = (short)g.width;
+        b->vpBounds.bottom = (short)Height((long)v->csDisplayModeID);
+        b->vpBounds.right = (short)Width((long)v->csDisplayModeID);
         b->vpVersion = 0; b->vpPackType = 0; b->vpPackSize = 0;
         b->vpHRes = 0x00480000; b->vpVRes = 0x00480000;
         b->vpPlaneBytes = 0;

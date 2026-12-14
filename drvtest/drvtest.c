@@ -75,7 +75,7 @@ static OSStatus Switch(long depthMode)
 {
     VDSwitchInfoRec s;
     OSStatus err;
-    s.csMode = (unsigned short)depthMode; s.csData = kModeID; s.csPage = 0; s.csBaseAddr = 0;
+    s.csMode = (unsigned short)depthMode; s.csData = 1; s.csPage = 0; s.csBaseAddr = 0;
     err = DoControl(cscSwitchMode, &s);
     Log("switch to mode", depthMode); Log("  result", err);
     return err;
@@ -100,7 +100,7 @@ static void Run(void)
     resolution.csPreviousDisplayModeID = kDisplayModeIDFindFirstResolution;
     Log("next resolution", DoStatus(cscGetNextResolution, &resolution));
     for (depth = kDepthMode1; depth <= kDepthMode3; depth++) {
-        parameters.csDisplayModeID = kModeID; parameters.csDepthMode = (DepthMode)depth; parameters.csVPBlockPtr = &block;
+        parameters.csDisplayModeID = 1; parameters.csDepthMode = (DepthMode)depth; parameters.csVPBlockPtr = &block;
         Log("video parameters", DoStatus(cscGetVideoParameters, &parameters));
         Log("  row bytes", block.vpRowBytes); Log("  pixel size", block.vpPixelSize);
     }
