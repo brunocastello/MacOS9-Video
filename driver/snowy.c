@@ -1,0 +1,456 @@
+/* Video driver for the ATI Mobility Radeon 9550 (ATY,M12) of the 12" iBook G4 mid 2005, Mac OS 9.
+ * One resolution (the one Open Firmware left), three depths: 256, thousands, millions.
+ * It changes only the pixel format, the byte swapping and the palette; timings are never touched.
+ * Written with the help of Claude (Anthropic). */
+#include <VideoServices.h>
+#include <Video.h>
+#include <Displays.h>
+#include <DriverGestalt.h>
+#include <DriverServices.h>
+#include <NameRegistry.h>
+#include <Devices.h>
+#include <Errors.h>
+
+#define CRTC_GEN_CNTL   0x0050
+#define PALETTE_INDEX   0x00B0
+#define PALETTE_DATA    0x00B4
+#define H_TOTAL_DISP    0x0200
+#define V_TOTAL_DISP    0x0208
+#define CRTC_OFFSET     0x0224
+#define CRTC_PITCH      0x022C
+#define SURFACE_CNTL    0x0B00
+#define kSwapFields     0x00F00000UL        /* SURFACE_CNTL: byte swapping of both memory windows */
+#define kSwap16         0x00500000UL
+#define kModeID         1                   /* the only resolution */
+#define kFrameMs        16
+
+static struct {
+    volatile UInt8 *regs, *memory;
+    RegEntryID node;
+    long width, height, pitch, offset;      /* pitch in pixels, offset of the picture in the memory */
+    long depth;                             /* 8, 15 or 32 */
+    UInt32 surface;
+    UInt8 gamma[3][256], clut[256][3];
+    InterruptServiceIDType vbl;
+    TimerID timer;
+    volatile Boolean running, interrupts;
+    volatile long frames;
+    Boolean gray;
+} g;
+
+static struct { GammaTbl head; UInt8 more[3 * 256]; } gGammaCopy;
+
+/* ---- the card ---- */
+static UInt32 Reg(UInt32 at)
+{
+    UInt32 v;
+    __asm__ volatile("lwbrx %0,0,%1" : "=r"(v) : "r"(g.regs + at));
+    __asm__ volatile("eieio");
+    return v;
+}
+static void SetReg(UInt32 at, UInt32 v)
+{
+    __asm__ volatile("stwbrx %0,0,%1" : : "r"(v), "r"(g.regs + at) : "memory");
+    __asm__ volatile("eieio");
+}
+static void Color(long index, UInt32 r, UInt32 green, UInt32 b)
+{
+    SetReg(PALETTE_INDEX, (UInt32)index);
+    SetReg(PALETTE_DATA, (r << 16) | (green << 8) | b);
+}
+/* In 256 colors the palette holds the colors; in the other depths it holds the gamma curves. */
+static void LoadPalette(void)
+{
+    long i;
+    for (i = 0; i < 256; i++)
+        if (g.depth == 8) Color(i, g.gamma[0][g.clut[i][0]], g.gamma[1][g.clut[i][1]], g.gamma[2][g.clut[i][2]]);
+        else Color(i, g.gamma[0][i], g.gamma[1][i], g.gamma[2][i]);
+}
+
+static long RowBytes(long depth) { return g.pitch * (depth == 8 ? 1 : depth == 15 ? 2 : 4); }
+static char *Base(void) { return (char *)g.memory + g.offset; }
+
+static void FillGray(long depth)
+{
+    UInt32 v = depth == 8 ? 0x7F7F7F7FUL : depth == 15 ? 0x3DEF3DEFUL : 0x007F7F7FUL;
+    volatile UInt32 *p = (volatile UInt32 *)Base();
+    long n = RowBytes(depth) / 4 * g.height;
+    while (n--) *p++ = v;
+    __asm__ volatile("eieio");
+}
+
+static void SetDepth(long depth)
+{
+    UInt32 format = depth == 8 ? 0x200 : depth == 15 ? 0x300 : 0x600;
+    g.depth = depth;
+    SetReg(SURFACE_CNTL, (g.surface & ~kSwapFields) | (depth == 15 ? kSwap16 : 0));
+    FillGray(depth);
+    SetReg(CRTC_GEN_CNTL, (Reg(CRTC_GEN_CNTL) & ~0xF00UL) | format);
+    LoadPalette();
+}
+
+/* depth modes as the Display Manager numbers them */
+static long DepthOf(long mode) { return mode == kDepthMode1 ? 8 : mode == kDepthMode2 ? 15 : mode == kDepthMode3 ? 32 : 0; }
+static short ModeOf(long depth) { return depth == 8 ? kDepthMode1 : depth == 15 ? kDepthMode2 : kDepthMode3; }
+
+/* ---- vertical blanking: a 60 Hz timer (the cursor moves on it) ---- */
+static OSStatus Tick(void *p1, void *p2);
+static void Schedule(void)
+{
+    AbsoluteTime when = AddDurationToAbsolute(kFrameMs * durationMillisecond, UpTime());
+    (void)SetInterruptTimer(&when, Tick, 0, &g.timer);
+}
+static OSStatus Tick(void *p1, void *p2)
+{
+    (void)p1; (void)p2;
+    if (!g.running) return noErr;
+    g.frames++;
+    if (g.interrupts && g.vbl) (void)VSLDoInterruptService(g.vbl);
+    Schedule();
+    return noErr;
+}
+
+/* ---- finding the card: the addresses are in the display node's parent ---- */
+static OSStatus FindCard(void)
+{
+    RegEntryIter cookie;
+    RegEntryID entry;
+    Boolean done = false;
+    UInt32 assigned[40], mapped[8];
+    RegPropertyValueSize size = sizeof(assigned), mappedSize = sizeof(mapped);
+    long i, cells, count;
+    OSStatus err = paramErr;
+
+    g.regs = g.memory = 0;
+    if (RegistryEntryIDInit(&entry) != noErr || RegistryEntryIterateCreate(&cookie) != noErr) return err;
+    if (RegistryEntrySearch(&cookie, kRegIterSubTrees, &entry, &done, "name", "ATY,SnowyParent", 16) == noErr && !done &&
+        RegistryPropertyGet(&entry, "assigned-addresses", assigned, &size) == noErr &&
+        RegistryPropertyGet(&entry, "AAPL,address", mapped, &mappedSize) == noErr) {
+        cells = size / 4;
+        count = mappedSize / 4;
+        for (i = 0; i * 5 + 4 < cells && i < count; i++) {
+            UInt32 reg = assigned[i * 5] & 0xFF, length = assigned[i * 5 + 4];
+            if (reg == 0x10 && length >= 0x01000000) g.memory = (volatile UInt8 *)mapped[i];
+            if (reg == 0x18 && length >= 0x1000) g.regs = (volatile UInt8 *)mapped[i];
+        }
+        if (g.regs && g.memory) err = noErr;
+    }
+    (void)RegistryEntryIterateDispose(&cookie);
+    return err;
+}
+
+/* Only the built-in panel's node: the second output's node shares the same hardware. */
+static Boolean IsPanel(const RegEntryID *node)
+{
+    char name[32];
+    static const char want[] = "ATY,Snowy_A";
+    RegPropertyValueSize size = sizeof(name);
+    int i;
+    if (RegistryPropertyGet(node, "name", name, &size) != noErr || size < sizeof(want)) return false;
+    for (i = 0; i < (int)sizeof(want); i++)
+        if (name[i] != want[i]) return false;
+    return true;
+}
+
+static OSStatus Initialize(const RegEntryID *node)
+{
+    long i, format;
+    if (!IsPanel(node)) return paramErr;
+    if (RegistryEntryIDInit(&g.node) != noErr || RegistryEntryIDCopy(node, &g.node) != noErr) return paramErr;
+    if (FindCard() != noErr) return paramErr;
+
+    g.width = (long)(((Reg(H_TOTAL_DISP) >> 16) & 0x1FF) + 1) * 8;
+    g.height = (long)((Reg(V_TOTAL_DISP) >> 16) & 0xFFF) + 1;
+    g.pitch = (long)(Reg(CRTC_PITCH) & 0x7FF) * 8;
+    g.offset = (long)(Reg(CRTC_OFFSET) & 0x07FFFFFF);
+    g.surface = Reg(SURFACE_CNTL);
+    format = (Reg(CRTC_GEN_CNTL) >> 8) & 0xF;
+    g.depth = format == 2 ? 8 : format == 3 ? 15 : 32;
+    if (g.pitch < g.width) return paramErr;
+    for (i = 0; i < 256; i++) {
+        g.gamma[0][i] = g.gamma[1][i] = g.gamma[2][i] = (UInt8)i;
+        g.clut[i][0] = g.clut[i][1] = g.clut[i][2] = (UInt8)i;
+    }
+    g.vbl = 0;
+    g.running = g.interrupts = g.gray = false;
+    g.frames = 0;
+    return noErr;
+}
+
+static OSStatus Open(void)
+{
+    if (g.running) return noErr;
+    if (VSLNewInterruptService(&g.node, kVBLInterruptServiceType, &g.vbl) != noErr) g.vbl = 0;
+    g.running = g.interrupts = true;
+    Schedule();
+    return noErr;
+}
+
+static OSStatus Close(void)
+{
+    AbsoluteTime remaining;
+    if (!g.running) return noErr;
+    g.running = g.interrupts = false;
+    (void)CancelTimer(g.timer, &remaining);
+    if (g.vbl) (void)VSLDisposeInterruptService(g.vbl);
+    g.vbl = 0;
+    return noErr;
+}
+
+/* ---- color tables ---- */
+static void SetGamma(const GammaTbl *table)
+{
+    long c, i;
+    if (table && table->gDataWidth == 8 && table->gDataCnt == 256 && (table->gChanCnt == 1 || table->gChanCnt == 3)) {
+        const UInt8 *data = (const UInt8 *)table->gFormulaData + table->gFormulaSize;
+        for (c = 0; c < 3; c++)
+            for (i = 0; i < 256; i++) g.gamma[c][i] = data[(table->gChanCnt == 3 ? c * 256 : 0) + i];
+    } else {
+        for (c = 0; c < 3; c++)
+            for (i = 0; i < 256; i++) g.gamma[c][i] = (UInt8)i;
+    }
+    LoadPalette();
+}
+
+static GammaTbl *CopyGamma(void)
+{
+    UInt8 *data = (UInt8 *)gGammaCopy.head.gFormulaData;
+    long c, i;
+    gGammaCopy.head.gVersion = 0;
+    gGammaCopy.head.gType = 0;
+    gGammaCopy.head.gFormulaSize = 0;
+    gGammaCopy.head.gChanCnt = 3;
+    gGammaCopy.head.gDataCnt = 256;
+    gGammaCopy.head.gDataWidth = 8;
+    for (c = 0; c < 3; c++)
+        for (i = 0; i < 256; i++) data[c * 256 + i] = g.gamma[c][i];
+    return &gGammaCopy.head;
+}
+
+/* csStart < 0: each entry says its own index; else entries csStart..csStart+csCount */
+static OSStatus SetEntries(const VDSetEntryRecord *r, Boolean direct)
+{
+    long i;
+    if (!r->csTable || direct != (g.depth != 8)) return controlErr;
+    for (i = 0; i <= r->csCount; i++) {
+        const ColorSpec *c = &r->csTable[i];
+        long at = r->csStart < 0 ? c->value : r->csStart + i;
+        UInt32 red = c->rgb.red >> 8, green = c->rgb.green >> 8, blue = c->rgb.blue >> 8;
+        if (at < 0 || at > 255) return controlErr;
+        if (!direct) {
+            g.clut[at][0] = (UInt8)red; g.clut[at][1] = (UInt8)green; g.clut[at][2] = (UInt8)blue;
+            Color(at, g.gamma[0][red], g.gamma[1][green], g.gamma[2][blue]);
+        } else if (g.depth == 15 && r->csCount <= 31) {     /* 32 levels, each covering 8 of the palette */
+            long k;
+            for (k = 0; k < 8 && at < 32; k++) Color(at * 8 + k, g.gamma[0][red], g.gamma[1][green], g.gamma[2][blue]);
+        } else {
+            Color(at, g.gamma[0][red], g.gamma[1][green], g.gamma[2][blue]);
+        }
+    }
+    return noErr;
+}
+
+/* ---- Control and Status ---- */
+static OSStatus Control(short code, void *p)
+{
+    switch (code) {
+    case cscKillIO:
+        return noErr;
+    case cscSetMode: {
+        VDPageInfo *v = p;
+        long depth = DepthOf(v->csMode);
+        if (!depth || v->csPage != 0) return paramErr;
+        if (depth != g.depth) SetDepth(depth);
+        v->csBaseAddr = Base();
+        return noErr;
+    }
+    case cscSwitchMode: {
+        VDSwitchInfoRec *v = p;
+        long depth = DepthOf(v->csMode);
+        if (!depth || v->csData != kModeID || v->csPage != 0) return paramErr;
+        if (depth != g.depth) SetDepth(depth);
+        v->csBaseAddr = Base();
+        return noErr;
+    }
+    case cscSetEntries:
+        return SetEntries(p, false);
+    case cscDirectSetEntries:
+        return SetEntries(p, true);
+    case cscSetGamma:
+        SetGamma((const GammaTbl *)((VDGammaRecord *)p)->csGTable);
+        return noErr;
+    case cscGrayPage:
+        if (((VDPageInfo *)p)->csPage != 0) return paramErr;
+        FillGray(g.depth);
+        return noErr;
+    case cscSetGray:
+        g.gray = ((VDGrayRecord *)p)->csMode != 0;
+        return noErr;
+    case cscSetInterrupt:
+        g.interrupts = !((VDFlagRecord *)p)->csMode;
+        return noErr;
+    case cscSavePreferredConfiguration:
+        return noErr;
+    default:
+        return controlErr;
+    }
+}
+
+static OSStatus Status(short code, void *p)
+{
+    switch (code) {
+    case cscGetMode: {
+        VDPageInfo *v = p;
+        v->csMode = ModeOf(g.depth); v->csPage = 0; v->csBaseAddr = Base();
+        return noErr;
+    }
+    case cscGetCurMode:
+    case cscGetPreferredConfiguration: {
+        VDSwitchInfoRec *v = p;
+        v->csMode = ModeOf(g.depth); v->csData = kModeID; v->csPage = 0; v->csBaseAddr = Base();
+        return noErr;
+    }
+    case cscGetEntries: {
+        VDSetEntryRecord *v = p;
+        long i;
+        if (!v->csTable) return paramErr;
+        for (i = 0; i <= v->csCount; i++) {
+            ColorSpec *c = &v->csTable[i];
+            long at = v->csStart < 0 ? c->value : v->csStart + i;
+            if (at < 0 || at > 255) return paramErr;
+            c->rgb.red = (UInt16)(g.clut[at][0] * 0x101);
+            c->rgb.green = (UInt16)(g.clut[at][1] * 0x101);
+            c->rgb.blue = (UInt16)(g.clut[at][2] * 0x101);
+        }
+        return noErr;
+    }
+    case cscGetPages:
+        ((VDPageInfo *)p)->csPage = 1;
+        return noErr;
+    case cscGetBaseAddr:
+        if (((VDPageInfo *)p)->csPage != 0) return paramErr;
+        ((VDPageInfo *)p)->csBaseAddr = Base();
+        return noErr;
+    case cscGetGray:
+        ((VDGrayRecord *)p)->csMode = g.gray;
+        return noErr;
+    case cscGetInterrupt:
+        ((VDFlagRecord *)p)->csMode = !g.interrupts;
+        return noErr;
+    case cscGetGamma:
+        ((VDGammaRecord *)p)->csGTable = (Ptr)CopyGamma();
+        return noErr;
+    case cscGetConnection: {
+        VDDisplayConnectInfoRec *v = p;
+        v->csDisplayType = kPanelConnect;
+        v->csConnectTaggedType = 0;
+        v->csConnectTaggedData = 0;
+        v->csConnectFlags = (1 << kAllModesValid) | (1 << kAllModesSafe);
+        v->csDisplayComponent = 0;
+        return noErr;
+    }
+    case cscGetModeTiming: {
+        VDTimingInfoRec *v = p;
+        if (v->csTimingMode != kModeID) return paramErr;
+        v->csTimingFormat = kDeclROMtables;
+        v->csTimingData = timingVESA_1024x768_60hz;
+        v->csTimingFlags = (1 << kModeValid) | (1 << kModeSafe) | (1 << kModeDefault);
+        return noErr;
+    }
+    case cscGetNextResolution: {
+        VDResolutionInfoRec *v = p;
+        UInt32 previous = (UInt32)v->csPreviousDisplayModeID;
+        if (previous == (UInt32)kDisplayModeIDFindFirstResolution || previous == (UInt32)kDisplayModeIDCurrent) {
+            v->csDisplayModeID = kModeID;
+            v->csHorizontalPixels = g.width;
+            v->csVerticalLines = g.height;
+            v->csRefreshRate = 60L << 16;
+            v->csMaxDepthMode = kDepthMode3;
+        } else if (previous == kModeID) {
+            v->csDisplayModeID = kDisplayModeIDNoMoreResolutions;
+        } else {
+            return paramErr;
+        }
+        return noErr;
+    }
+    case cscGetVideoParameters: {
+        VDVideoParametersInfoRec *v = p;
+        VPBlock *b = (VPBlock *)v->csVPBlockPtr;
+        long depth = DepthOf(v->csDepthMode);
+        if (!depth || v->csDisplayModeID != kModeID) return paramErr;
+        b->vpBaseOffset = 0;
+        b->vpRowBytes = (short)RowBytes(depth);
+        b->vpBounds.top = 0; b->vpBounds.left = 0;
+        b->vpBounds.bottom = (short)g.height; b->vpBounds.right = (short)g.width;
+        b->vpVersion = 0; b->vpPackType = 0; b->vpPackSize = 0;
+        b->vpHRes = 0x00480000; b->vpVRes = 0x00480000;
+        b->vpPlaneBytes = 0;
+        b->vpPixelType = depth == 8 ? 0 : 16;
+        b->vpPixelSize = (short)(depth == 15 ? 16 : depth);
+        b->vpCmpCount = depth == 8 ? 1 : 3;
+        b->vpCmpSize = depth == 15 ? 5 : 8;
+        v->csPageCount = 1;
+        v->csDeviceType = depth == 8 ? clutType : directType;
+        return noErr;
+    }
+    case cscSupportsHardwareCursor:
+        ((VDSupportsHardwareCursorRec *)p)->csSupportsHardwareCursor = 0;
+        return noErr;
+    default:
+        return statusErr;
+    }
+}
+
+#ifndef SNOWY_IN_APPLICATION
+DriverDescription TheDriverDescription = {
+    kTheDescriptionSignature,
+    kInitialDriverDescriptor,
+    { "\pATY,Snowy", { 1, 0, developStage, 1 } },
+    { kDriverIsOpenedUponLoad | kDriverIsUnderExpertControl, "\p.Display_Snowy" },
+    { 1, { { kServiceCategoryNdrvDriver, kNdrvTypeIsVideo, { 1, 0, developStage, 1 } } } }
+};
+
+static OSStatus Gestalt(DriverGestaltParam *pb)
+{
+    switch (pb->driverGestaltSelector) {
+    case kdgSync:               pb->driverGestaltResponse = 1; break;
+    case kdgVersion:            pb->driverGestaltResponse = 0x01004001; break;
+    case kdgDeviceType:         pb->driverGestaltResponse = 'disp'; break;
+    case kdgInterface:          pb->driverGestaltResponse = 'pci '; break;
+    case kdgSupportsSwitching:
+    case kdgSupportsPowerCtl:   pb->driverGestaltResponse = 0; break;
+    default:                    return statusErr;
+    }
+    return noErr;
+}
+
+OSStatus DoDriverIO(AddressSpaceID space, IOCommandID id, IOCommandContents contents,
+                    IOCommandCode code, IOCommandKind kind)
+{
+    OSStatus err;
+    (void)space;
+    switch (code) {
+    case kInitializeCommand:    err = Initialize(&contents.initialInfo->deviceEntry); break;
+    case kReplaceCommand:       err = Initialize(&contents.replaceInfo->deviceEntry); break;
+    case kFinalizeCommand:
+    case kSupersededCommand:    err = Close(); break;
+    case kOpenCommand:          err = Open(); break;
+    case kCloseCommand:         err = noErr; break;      /* the screen stays in use */
+    case kKillIOCommand:        err = noErr; break;
+    case kControlCommand: {
+        CntrlParam *pb = (CntrlParam *)contents.pb;
+        err = Control(pb->csCode, *(void **)pb->csParam);
+        break;
+    }
+    case kStatusCommand: {
+        CntrlParam *pb = (CntrlParam *)contents.pb;
+        err = pb->csCode == kDriverGestaltCode ? Gestalt((DriverGestaltParam *)pb)
+                                               : Status(pb->csCode, *(void **)pb->csParam);
+        break;
+    }
+    default:                    err = paramErr; break;
+    }
+    if (kind & kImmediateIOCommandKind) return err;
+    return IOCommandIsComplete(id, (OSErr)err);
+}
+#endif
