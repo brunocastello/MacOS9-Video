@@ -21,12 +21,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # kept between builds: the archive is slow
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/dl
+          key: mpw-${{ env.MPW_SHA256 }}
+
       - name: Download Apple interfaces
         run: |
           mkdir -p "$RUNNER_TEMP/dl"
           cd "$RUNNER_TEMP/dl"
-          curl -fsSL --retry 5 --retry-all-errors -o MPW-GM.img.bin "$MPW_URL"
+          [ -f MPW-GM.img.bin ] || curl -fsSL --retry 5 --retry-all-errors -o MPW-GM.img.bin "$MPW_URL"
           echo "$MPW_SHA256  MPW-GM.img.bin" | sha256sum -c
+
+      - name: Test the resolution arithmetic
+        run: cc -O1 -Wall -Werror -fsanitize=address,undefined -DMODES_TEST -I driver tools/test_modes.c driver/modes.c -o /tmp/t && /tmp/t
 
       - name: Build
         run: |
@@ -38,10 +47,15 @@ jobs:
             -e INTERFACESFILE=/tmp/mpw/MPW-GM.img.bin \
             "$RETRO68_IMAGE" bash -euxc '
               tc=/Retro68-build/toolchain/powerpc-apple-macos/cmake/retroppc.toolchain.cmake
+              # the 68K part of the extension first
+              cmake -S extension -B /tmp/build68 -DCMAKE_TOOLCHAIN_FILE=/Retro68-build/toolchain/m68k-apple-macos/cmake/retro68.toolchain.cmake
+              cmake --build /tmp/build68
               cmake -S . -B /tmp/build -DCMAKE_TOOLCHAIN_FILE="$tc"
-              cmake --build /tmp/build
-              cp /tmp/build/snowy.pef out/
+              cmake --build /tmp/build -j4 -- -k
+              cp /tmp/build/snowy.pef /tmp/build/snowy2.pef /tmp/build68/MonitorLoader.flt /tmp/build/monitor.pef /tmp/build/monitorEmulator.pef /tmp/build/MonitorCheck.bin out/
             '
+          sudo chown -R "$(id -u)" out
+          python3 -I tools/mkext.py out/MonitorLoader.flt out/monitor.pef out/MonitorSupport.bin "Monitor Support" 1.0 out/snowy.pef out/snowy2.pef
           ls -l out
 
       # MacBinary file: decode with StuffIt Expander on Mac OS 9.
